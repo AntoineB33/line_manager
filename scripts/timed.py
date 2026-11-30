@@ -552,6 +552,7 @@ def _percent(tok: str) -> Fraction:
 
 
 _LABEL = re.compile(r"\s*\(([A-Za-z]+\d+[A-Za-z0-9]*)\)\s*")
+_RULE_START = re.compile(r"\(([A-Za-z]+\d+[A-Za-z0-9]*)\)\s")  # (a label then a comma is prose naming rules)
 
 
 def parse_timed_rule(text: str) -> TimedRule:
@@ -647,15 +648,25 @@ _RESTRICTION = re.compile(r'-?\s*"([^"]+)"\s*:\s*generated script may (?:place o
 
 def parse_document(text: str) -> TimedRules:
     """default_scheduler_rules.md: its duration constraints, its placement restrictions and
-    its element rules, each "(Rn) ..." until the next one, a blank line or a heading. A
-    section whose heading says "(examples)" is not read."""
+    its element rules (`rule_texts`)."""
+    durations, restricted = _document(text)[1:]
+    return TimedRules([parse_timed_rule(t) for _, t in rule_texts(text)], durations, restricted)
+
+
+def rule_texts(text: str) -> list[tuple[str, str]]:
+    """The element rules of the document, (label, text): each "(Rn) ..." until the next
+    one, a blank line or a heading. A section whose heading says "(examples)" is not read."""
+    return _document(text)[0]
+
+
+def _document(text: str):
     rules, durations, restricted = [], {}, {}
     section, current = "", None
 
     def flush():
         nonlocal current
         if current is not None:
-            rules.append(parse_timed_rule(current))
+            rules.append((_RULE_START.match(current).group(1), current))
             current = None
     for line in text.splitlines():
         s = line.strip()
@@ -678,13 +689,13 @@ def parse_document(text: str) -> TimedRules:
             if not m:
                 raise TimedError(f"a placement restriction is expected, not {s!r}")
             restricted[m.group(1)] = tuple(a.strip() for a in m.group(2).split(",")) if m.group(2) else ()
-        elif _LABEL.match(s):
+        elif _RULE_START.match(s):
             flush()
             current = s
         elif current is not None:
             current += " " + s
     flush()
-    return TimedRules(rules, durations, restricted)
+    return rules, durations, restricted
 
 
 # ---------------------------------------------------------------- the line

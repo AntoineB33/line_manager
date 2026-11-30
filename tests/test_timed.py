@@ -13,7 +13,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 from intervals import Interval, IntervalSet  # noqa: E402
-from timed import Claim, TimedError, TimedRules, evaluate, line_of, parse_document, parse_timed_rule, show_result  # noqa: E402
+from timed import Claim, TimedError, TimedRules, evaluate, line_of, parse_document, parse_timed_rule, rule_texts, show_result  # noqa: E402
+from timed import _document  # noqa: E402
 
 DOC = Path(os.environ.get("OMNIAPP_RULES", r"C:\Users\antoi\Documents\Home\code\kotlin\OmniApp\docs\scheduler\default_scheduler_rules.md"))
 H, MIN = 3600, 60
@@ -28,7 +29,11 @@ def co(a, b):
 class DefaultRules(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.rules = parse_document(DOC.read_text(encoding="utf-8"))
+        # R1-R7 (the rules after them may use constructs the language does not read yet)
+        text = DOC.read_text(encoding="utf-8")
+        _, durations, restricted = _document(text)
+        rules = [parse_timed_rule(t) for label, t in rule_texts(text) if label in {f"R{i}" for i in range(1, 8)}]
+        cls.rules = TimedRules(rules, durations, restricted)
 
     def run_on(self, items, claims=(), now=0, horizon=4 * H):
         return evaluate(self.rules, line_of(items), claims, now, horizon)

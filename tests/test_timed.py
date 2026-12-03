@@ -1,6 +1,6 @@
 """Timed rules (scripts/timed.py): OmniApp's default rules read and evaluated as written.
 
-The rules come from OmniApp's docs/scheduler/default_scheduler_rules.md (OMNIAPP_RULES, or
+The rules come from OmniApp's docs/scheduler/default_scheduler_rules_math.md, the formal syntax (OMNIAPP_RULES, or
 its usual path); the few rules written here use \\u2192 for the arrow, so that the golden
 files' scan of the rules written in the tests does not read them."""
 
@@ -12,124 +12,146 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
-from intervals import Interval, IntervalSet  # noqa: E402
-from timed import Claim, TimedError, TimedRules, evaluate, line_of, parse_document, parse_timed_rule, rule_texts, show_result  # noqa: E402
-from timed import _document  # noqa: E402
+from intervals import EPS, Interval, IntervalSet, Pos  # noqa: E402
+from timed import Claim, TimedError, TimedRules, evaluate, line_of, parse_formal, parse_formal_rule, parse_timed_rule, show_result  # noqa: E402
 
-DOC = Path(os.environ.get("OMNIAPP_RULES", r"C:\Users\antoi\Documents\Home\code\kotlin\OmniApp\docs\scheduler\default_scheduler_rules.md"))
+DOC = Path(os.environ.get("OMNIAPP_RULES", r"C:\Users\antoi\Documents\Home\code\kotlin\OmniApp\docs\scheduler\default_scheduler_rules_math.md"))
 H, MIN = 3600, 60
-SHUT = [("all computer shut", 100), ("all phone shut", 100)]
+LOCKED = ["no computer unlocked", "no phone unlocked"]
 
 
 def co(a, b):
     return IntervalSet.of(Interval(a, b, True, False))
 
 
-@unittest.skipUnless(DOC.exists(), "OmniApp's default_scheduler_rules.md is not there")
+def cc(a, b):
+    return IntervalSet.of(Interval(a, b, True, True))
+
+
+@unittest.skipUnless(DOC.exists(), "OmniApp's default_scheduler_rules_math.md is not there")
 class DefaultRules(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # R1-R7 (the rules after them may use constructs the language does not read yet)
-        text = DOC.read_text(encoding="utf-8")
-        _, durations, restricted = _document(text)
-        rules = [parse_timed_rule(t) for label, t in rule_texts(text) if label in {f"R{i}" for i in range(1, 8)}]
-        cls.rules = TimedRules(rules, durations, restricted)
+        cls.text = DOC.read_text(encoding="utf-8")
+        cls.rules = parse_formal(cls.text)
 
     def run_on(self, items, claims=(), now=0, horizon=4 * H):
         return evaluate(self.rules, line_of(items), claims, now, horizon)
 
-    def placed(self, res, kind):
+    def line(self, res, kind):
         out = IntervalSet()
-        for _, k, _, s in res.placed:
-            if k == kind:
-                out = out | s
+        for by in res.line.get(kind, {}).values():
+            out = out | by
         return out
 
-    def test_reads_r1_to_r7_as_written(self):
-        self.assertEqual([r.label for r in self.rules.rules], [f"R{i}" for i in range(1, 8)])
-        for r in self.rules.rules:
-            again = parse_timed_rule(str(r))
-            self.assertEqual(str(again), str(r))
+    def starts(self, res, kind):
+        return [iv.lo for iv in self.line(res, kind).intervals]
+
+    def test_reads_the_document_as_written(self):
+        self.assertEqual([r.label for r in self.rules.rules], [f"R{i}" for i in range(1, 17)])
         self.assertEqual(self.rules.durations["20s break"], ("exact", F(20)))
         self.assertEqual(self.rules.durations["15min break"], ("exact", F(15 * MIN)))
         self.assertEqual(self.rules.restricted["sleep"], ())
-        self.assertEqual(self.rules.restricted["5min break"], ("R5",))
-        self.assertEqual([r.label for r in self.rules.closure], ["R1", "R2", "R3", "R7"])
+        self.assertEqual(self.rules.restricted["5min break"], ("R4", "R7"))
+        self.assertEqual([r.label for r in self.rules.scheduling], ["R6", "R7", "R8"])
+        self.assertEqual([k for k, _ in self.rules.given], ["Tasks", "TreeRules", "Nights", "PresenceRatios", "MinimumTimes"])
+        self.assertIn(("sleep", "Nights", True), self.rules.start)
+        self.assertIn(("inactivity", "(-∞, +∞)", False), self.rules.start)
+        self.assertTrue(self.rules.goals.startswith('minimize "inactivity" ≫'))
+
+    def test_given_tasks_and_tree_rules(self):
+        rs = parse_formal(self.text, tasks=("task A", "task B"), tree_rules=['"task A" \u2192 no "no screen"'])
+        self.assertEqual(str(rs.rules[14]), '(R15) "inactivity" → "task A" 0% at p & "task B" 0% at p')
+        self.assertEqual(rs.rules[-1].label, "R17")
+        res = evaluate(rs, line_of([("task A", 100, 200, 100), ("5min break", 150, 160, 100)]), (), 0, 300)
+        self.assertEqual(str(self.line(res, "inactivity")), "(-inf, 100) U [200, +inf)")
+        self.assertIn(("R17", "no screen"), [(lab, k) for lab, k, _ in res.contradictions])
+        with self.assertRaisesRegex(TimedError, "not a name"):
+            parse_formal(self.text, tree_rules=['A \u2192 "x"'])
+
+    def test_minus_infinity_puts_the_first_20s_break_right_of_the_chip(self):
+        res = self.run_on([], horizon=30 * MIN)
+        self.assertEqual(self.line(res, "20s break").intervals[0], Interval(EPS, Pos(20, 1), True, True))
+        self.assertEqual(self.starts(res, "20s break")[1], Pos(1220, 1))  # 20 minutes after its end
+        # a 20s break in the past is the last instance: -∞ is history
+        res = self.run_on([("20s break", -300, -280, 100)], horizon=30 * MIN)
+        self.assertEqual(self.starts(res, "20s break")[1], 920)  # [-300, -280] closed by its duration rule: 20 minutes after -280
 
     def test_chains_from_the_last_breaks(self):
-        res = self.run_on([("20s break", -300, -280, 100), ("5min break", -900, -600, 100),
-                           ("15min break", -2000, -1100, 100), ("no screen", -2000, -1100, 100), ("no screen", -900, -600, 100)])
-        twenty = self.placed(res, "20s break")
-        self.assertEqual(twenty.intervals[0], Interval(920, 940, True, False))  # 20 minutes after the last one
-        self.assertEqual(twenty.intervals[1], Interval(2140, 2160, True, False))
-        self.assertEqual(str(self.placed(res, "5min break")), "[3000, 3300) U [10600, 10900)")  # an hour; reset by the 15 min
-        self.assertEqual(str(self.placed(res, "15min break")), "[6100, 7000) U [14200, 15100)")  # two hours after 15 min of no screen
-        self.assertTrue(co(3000, 3300).issubset(self.placed(res, "no screen")))  # R2
+        res = self.run_on([("no screen", -1200, 0, 100), ("20s break", -10, 10, 100)], horizon=3 * H)
+        self.assertEqual(self.starts(res, "5min break"), [3610])  # an hour after the end of the no screen (the 20s break's, 10)
+        self.assertEqual(self.starts(res, "15min break"), [7210])  # two hours after it
+        self.assertTrue(self.line(res, "5min break").issubset(self.line(res, "no screen")))
         self.assertEqual(res.contradictions, [])
 
-    def test_a_break_due_while_everything_is_shut_moves_to_the_start_of_it(self):
-        shut = [(k, 3300, 4200, v) for k, v in SHUT]
-        res = self.run_on([("5min break", -300, 0, 100), ("20s break", 2000, 2020, 100)] + shut, horizon=2 * H)
-        five = self.placed(res, "5min break")
-        self.assertEqual(five.intervals[0], Interval(3300, 3600, True, False))  # l of the shut period, not 3600
-        self.assertEqual(five.intervals[1], Interval(3600 + H, 3900 + H, True, False))  # then an hour after it
-        # the 20s break due at 3220 is outside; the next one, due at 4420, is not moved
-        self.assertTrue(self.placed(res, "20s break").intervals[0] == Interval(3220, 3240, True, False))
-        only_phone = self.run_on([("5min break", -300, 0, 100), ("all phone shut", 3300, 4200, 100)], horizon=H)
-        self.assertEqual(str(self.placed(only_phone, "5min break")), "[3600, 3900)")  # not everything is shut
+    def test_a_break_due_while_locked_rolls_back_to_the_start_of_the_lock(self):
+        lock = [(k, 3500, 3980, 100) for k in LOCKED]
+        res = self.run_on([("no screen", -1200, 0, 100)] + lock, horizon=2 * H)
+        self.assertEqual(self.starts(res, "5min break"), [3500])
+        # a lock of 15 minutes or more in (p, p + 1h) is the left side's: no 5min break for that p
+        long = [(k, 3500, 4700, 100) for k in LOCKED]
+        res = self.run_on([("no screen", -1200, 0, 100)] + long, horizon=2 * H)
+        self.assertEqual(self.starts(res, "5min break"), [])
 
-    def test_a_20s_break_is_not_placed_while_everything_is_shut(self):
-        shut = [(k, 1000, 2000, v) for k, v in SHUT]
-        res = self.run_on([("20s break", -100, -80, 100)] + shut, horizon=H)
-        self.assertEqual(self.placed(res, "20s break").intervals[0], Interval(2000, 2020, True, False))
-        forever = [(k, 1000, float("inf"), v) for k, v in SHUT]
+    def test_a_5min_break_due_behind_the_chip_under_a_lock_is_cancelled(self):
+        lock = [(k, 3900, 5000, 100) for k in LOCKED]
+        res = self.run_on([("no screen", -1200, 0, 100)] + lock, now=4000, horizon=2 * H)
+        self.assertTrue(all(x > 5000 for x in self.starts(res, "5min break")))  # only the next one, after the lock
+        res = self.run_on([("no screen", -1200, 0, 100)], now=4000, horizon=2 * H)
+        self.assertEqual(self.starts(res, "5min break")[0], Pos(4000, 1))  # not locked: right of the chip
+
+    def test_a_20s_break_is_not_placed_while_locked(self):
+        lock = [(k, 1000, 2000, 100) for k in LOCKED]
+        res = self.run_on([("20s break", -100, -80, 100)] + lock, horizon=H)
+        self.assertEqual(self.starts(res, "20s break")[1], 2000)
+        forever = [(k, 1000, float("inf"), 100) for k in LOCKED]
         res = self.run_on([("20s break", -100, -80, 100)] + forever, horizon=H)
-        self.assertEqual(str(self.placed(res, "20s break")), "{}")  # no t: nothing placed
+        self.assertEqual(len(self.starts(res, "20s break")), 1)  # no t: nothing placed
 
     def test_user_edits_are_not_contradicted(self):
         claims = [Claim("5min break", co(3500, 3700))]
-        res = self.run_on([("5min break", -300, 0, 100)], claims, horizon=H)
-        self.assertEqual(str(self.placed(res, "5min break")), "[3700, 4000)")
-        # through the rules: a 5min break brings "no screen", which the user refused at 3800
-        claims = [Claim("no screen", co(3800, 3810))]
-        res = self.run_on([("5min break", -300, 0, 100)], claims, horizon=H)
-        self.assertEqual(str(self.placed(res, "5min break")), "[3810, 4110)")
+        res = self.run_on([("no screen", -1200, 0, 100)], claims, horizon=H + 10 * MIN)
+        five = self.line(res, "5min break")
+        self.assertFalse(five & co(3500, 3700))
         self.assertEqual(res.contradictions, [])
-
-    def test_a_rule_without_clipping_reports_what_it_contradicts(self):
-        # the user said "screen" (no "no screen") where they put a 5min break themselves: R2 still holds
-        res = self.run_on([("5min break", 600, 900, 100)], [Claim("no screen", co(700, 800))], horizon=H // 2)
-        self.assertEqual([(lab, k, str(s)) for lab, k, s in res.contradictions], [("R2", "no screen", "[700, 800)")])
-
-    def test_only_the_last_break_before_the_chip_is_still_owed(self):
-        res = self.run_on([("20s break", -5000, -4980, 100), ("20s break", -3000, -2980, 100)], horizon=10 * MIN)
-        self.assertEqual(str(self.placed(res, "20s break")), "[0, 20)")  # overdue: now, once
-        res = self.run_on([("20s break", -5000, -4980, 100), ("20s break", -300, -280, 100)], horizon=30 * MIN)
-        self.assertEqual(str(self.placed(res, "20s break")), "[920, 940)")  # the older one is history
-
-    def test_exact_duration_is_kept(self):
-        res = self.run_on([("20s break", -300, -280, 100), ("20s break", 940, 960, 100)], horizon=H // 2)
-        # 920 would touch the user's [940, 960): a 40 s break; nothing is in the window, so a
-        # position after it, with a gap of one point
-        self.assertNotIn(Interval(920, 940, True, False), self.placed(res, "20s break").intervals)
 
     def test_the_hour_before_bed(self):
         res = self.run_on([("sleep", 10000, 30000, 100)], [Claim("1h before bed", co(7000, 8000))], horizon=H)
-        self.assertEqual(str(self.placed(res, "1h before bed")), "[6400, 7000) U [8000, 10000)")
+        self.assertEqual(str(self.line(res, "1h before bed")), "[6400, 7000) U [8000, 10000)")
         res = self.run_on([("sleep", 10000, 30000, 100)], now=8000, horizon=9000)
-        self.assertEqual(str(self.placed(res, "1h before bed")), "[8000, 10000)")
+        self.assertEqual(str(self.line(res, "1h before bed")), "(8000, 10000)")  # where possible: right of the chip
 
-    def test_a_restricted_kind_is_placed_only_by_its_rules(self):
-        extra = parse_timed_rule('(R9) A \u2192 "20s break" 100% at p')
-        with self.assertRaisesRegex(TimedError, "only \\(R4\\) may place"):
-            TimedRules(self.rules.rules + [extra], self.rules.durations, self.rules.restricted)
-        never = parse_timed_rule('(R9) A \u2192 sleep 100% at p')
-        with self.assertRaisesRegex(TimedError, "may never place"):
-            TimedRules(self.rules.rules + [never], self.rules.durations, self.rules.restricted)
+    def test_no_screen_is_locked_by_its_leftmost_operand(self):
+        res = self.run_on([("sleep", 100, 200, 100)], horizon=10)
+        self.assertTrue(co(100, 200).issubset(self.line(res, "no computer unlocked")))
+        self.assertFalse(self.line(res, "not on computer"))
+        # where the user said the computer is unlocked, the other operand
+        res = self.run_on([("sleep", 100, 200, 100)], [Claim("no computer unlocked", co(150, 160))], horizon=10)
+        self.assertEqual(str(self.line(res, "not on computer")), "[150, 160)")
+        self.assertFalse(self.line(res, "no computer unlocked") & co(150, 160))
 
     def test_a_result_reads_the_same_twice(self):
         items = [("20s break", -300, -280, 100), ("5min break", -900, -600, 100), ("sleep", 9000, 20000, 100)]
         self.assertEqual(show_result(self.run_on(items)), show_result(self.run_on(items)))
+
+
+class Formal(unittest.TestCase):
+    def test_errors(self):
+        for left, right, why in [
+            ("A", '"x" at p', "not a name"),
+            ('"a" & no "b" on (p, p + 1h)', '"c"', "met at points"),
+            ('"a"', '"c" from x', "x is not defined"),
+            ('not -∞', '"c"', "operand of the left side"),
+            ('"a"', 'first', "not a name"),
+        ]:
+            with self.assertRaisesRegex(TimedError, why, msg=f"{left} → {right}"):
+                parse_formal_rule("R1", left, right, {})
+
+    def test_conditions_and_positions(self):
+        r = parse_formal_rule("R1", 'end of "a"', 'let t = first x ≥ p + 10s for "b" from x where not "c" at x; '
+                                                  'if "c" at t − ε then nothing else "b" from (if "d" at t then l("d", t) else t)', {})
+        self.assertEqual(str(r), '(R1) end of ("a") → let t = first x >= p + 10s for "b" 100% from x where not "c" at x; '
+                                 'if "c" at t - ε then nothing else "b" 100% from (if "d" at t then l("d", t) else t)')
 
 
 class Language(unittest.TestCase):
@@ -149,7 +171,7 @@ class Language(unittest.TestCase):
         r = parse_timed_rule('(Q1) A & (B) in [l - 10s, l) \u2192 C 50% on [r, r + 5s)')
         rs = TimedRules([r], {"C": ("minimum", F(5))})
         res = evaluate(rs, line_of([("A", 0, 10, 100), ("B", -5, -1, 100), ("A", 30, 40, 100)]), (), 0, 100)
-        self.assertEqual(show_result(res)["placed"], ["(Q1) C 50%: [10, 15)"])  # only the A with a B just before
+        self.assertEqual(show_result(res)["placed"], ["(Q1) \"C\" 50%: [10, 15)"])  # only the A with a B just before
 
 
 if __name__ == "__main__":

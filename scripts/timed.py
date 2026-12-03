@@ -32,6 +32,11 @@ Right side:
         of its maximal intervals).
     let t = first x >= ... where ...; if E at t then P else P
         l(E, t) / r(E, t): the edges of the maximal interval of E containing t.
+    if E at t then P else P          a test at a variable already bound (nests: else if ...)
+    let t' = max(l(E, t), now); P    a variable bound to a position written, then P with it
+    nothing                          places nothing (a branch that cancels)
+    The test "(E, duration > 5min) at t" holds where the maximal interval of E containing t
+    is longer than 5min.
 
 Evaluation (`evaluate`): the rules with a window or a search ("scheduling" rules) are
 decided one instance (a maximal interval i of their base) at a time, by increasing
@@ -61,10 +66,10 @@ from rules import And, Atom, Not, Or, RuleError, _fmt
 
 UNITS = {"s": 1, "min": 60, "h": 3600, "d": 86400}
 _NUM = r"\d+(?:/\d+|\.\d+)?"
-_TOKEN = re.compile(r'\s*("[^"]*"|\+∞|-∞|∞|\+inf\b|-inf\b|→|->|>=|<=|≥|≤|∩|' + _NUM + r'\s*%|' + _NUM +
+_TOKEN = re.compile(r'\s*("[^"]*"|\+∞|-∞|∞|\+inf\b|-inf\b|→|->|↔|>=|<=|≥|≤|∩|ε|' + _NUM + r'\s*%|' + _NUM +
                     r"(?:s|min|h|d)?(?![A-Za-z0-9_])|[A-Za-z_][A-Za-z0-9_']*(?:-[A-Za-z][A-Za-z0-9_']*)*|[()\[\],;:&|+\-=<>!])")
 KEYWORDS = {"no", "not", "and", "or", "in", "at", "on", "of", "if", "then", "else", "let", "first", "where", "for",
-            "duration", "max", "excluding", "self-placed", "non-contradicting", "user", "edits", "mode"}
+            "duration", "max", "excluding", "self-placed", "non-contradicting", "user", "edits", "mode", "nothing"}
 ANCHORS = ("p", "l", "r", "now")
 _OPS = {">=": ">=", "<=": "<=", ">": ">", "<": "<", "=": "=", "≥": ">=", "≤": "<="}
 _CMP = {">=": lambda a, b: a >= b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, "<": lambda a, b: a < b,
@@ -104,7 +109,7 @@ def show_duration(d: Fraction) -> str:
 
 
 def show_kind(k: str) -> str:
-    return k if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and k not in KEYWORDS and k not in ANCHORS else f'"{k}"'
+    return f'"{k}"'
 
 
 # ---------------------------------------------------------------- left sides
@@ -135,9 +140,34 @@ class Window:
     hi_closed: bool
     present: bool
     exclude_self: bool = False
+    every: bool = False  # "E on I" (formal): E at every position of I
 
     def kinds(self) -> list[str]:
         return self.f.kinds()
+
+
+@dataclass(frozen=True)
+class EndOf:
+    """end of E (formal): the right bound of each maximal interval of E."""
+    f: object
+
+    def kinds(self) -> list[str]:
+        return self.f.kinds()
+
+    def region(self, vals, universe, empty):
+        got = self.f.region(vals, universe, empty).on(-INF, INF)
+        return Region.of(IntervalSet(Interval.point(iv.hi) for iv in got.intervals if type(iv.hi) is Pos))
+
+
+@dataclass(frozen=True)
+class MinusInf:
+    """-∞ (formal): met only at p = -∞, the left end of the line (no position of it)."""
+
+    def kinds(self) -> list[str]:
+        return []
+
+    def region(self, vals, universe, empty):
+        return empty
 
 
 def show(f, inner=False) -> str:
@@ -150,13 +180,17 @@ def show(f, inner=False) -> str:
         return "not " + show(f.f, True)
     if isinstance(f, Dur):
         return f"({show(f.f)}, duration {f.op} {show_duration(f.d)})"
+    if isinstance(f, EndOf):
+        return "end of " + (show(f.f) if isinstance(f.f, Dur) else f"({show(f.f)})")
+    if isinstance(f, MinusInf):
+        return "-∞"
     if isinstance(f, Window):
         inner = show(f.f) if isinstance(f.f, Dur) else f"({show(f.f)})"
-        s = ("" if f.present else "no ") + f"{inner} in {show_interval(f.lo, f.hi, f.lo_closed, f.hi_closed)}"
+        s = ("" if f.present else "no ") + f"{inner} {'on' if f.every else 'in'} {show_interval(f.lo, f.hi, f.lo_closed, f.hi_closed)}"
         return s + (" [excluding self-placed]" if f.exclude_self else "")
     if isinstance(f, (And, Or)):
         if not f.parts:
-            return "true"
+            return "true" if isinstance(f, And) else "false"
         s = (" & " if isinstance(f, And) else " or ").join(show(p, True) for p in f.parts)
         return f"({s})" if inner and len(f.parts) > 1 else s
     raise TypeError(f)
@@ -167,18 +201,20 @@ def show(f, inner=False) -> str:
 
 @dataclass(frozen=True)
 class Ref:
-    """name + off: an anchor (p, l, r, now), a bound variable, or ±∞ (name "+inf"/"-inf")."""
+    """name + off + eps ε: an anchor (p, l, r, now), a bound variable, or ±∞ (name "+inf"/"-inf")."""
     name: str
     off: Fraction = Fraction(0)
+    eps: int = 0
 
 
 @dataclass(frozen=True)
 class Edge:
-    """l(f, var) or r(f, var), + off."""
+    """l(f, at) or r(f, at), + off + eps ε (at: a position written)."""
     side: str
     f: object
-    var: str
+    at: object
     off: Fraction = Fraction(0)
+    eps: int = 0
 
 
 @dataclass(frozen=True)
@@ -186,15 +222,83 @@ class Max:
     parts: tuple
 
 
+@dataclass(frozen=True)
+class IfPos:
+    """(if C then a else b) (formal): a position chosen by a condition."""
+    cond: object
+    a: object
+    b: object
+
+
+@dataclass(frozen=True)
+class FirstPos:
+    """first x >= bound for R where C (formal): the smallest position x >= bound (and right of the chip) where C is
+    met and R can be chosen; +∞ if there is none."""
+    var: str
+    bound: object
+    rhs: object
+    cond: object = None
+
+
+def _show_off(off: Fraction, eps: int) -> str:
+    s = f" {'+' if off > 0 else '-'} {show_duration(abs(off))}" if off else ""
+    if eps:
+        s += f" {'+' if eps > 0 else '-'} " + ("ε" if abs(eps) == 1 else f"{abs(eps)}ε")
+    return s
+
+
 def show_pos(a) -> str:
     if isinstance(a, Max):
         return "max(" + ", ".join(map(show_pos, a.parts)) + ")"
+    if isinstance(a, IfPos):
+        return f"(if {show_cond(a.cond)} then {show_pos(a.a)} else {show_pos(a.b)})"
+    if isinstance(a, FirstPos):
+        return f"first {a.var} >= {show_pos(a.bound)} for {a.rhs}" + (f" where {show_cond(a.cond)}" if a.cond is not None else "")
     if isinstance(a, Ref) and a.name in ("+inf", "-inf"):
         return "+∞" if a.name == "+inf" else "-∞"
-    base = a.name if isinstance(a, Ref) else f"{a.side}({show(a.f)}, {a.var})"
-    if a.off:
-        return f"{base} {'+' if a.off > 0 else '-'} {show_duration(abs(a.off))}"
-    return base
+    base = a.name if isinstance(a, Ref) else f"{a.side}({show(a.f)}, {show_pos(a.at)})"
+    return base + _show_off(a.off, a.eps)
+
+
+# ---------------------------------------------------------------- conditions (formal): E at x, not, and, or
+
+
+@dataclass(frozen=True)
+class CAt:
+    f: object
+    at: object
+
+
+@dataclass(frozen=True)
+class CNot:
+    c: object
+
+
+@dataclass(frozen=True)
+class CAnd:
+    parts: tuple
+
+
+@dataclass(frozen=True)
+class COr:
+    parts: tuple
+
+
+def show_cond(c, inner=False) -> str:
+    if isinstance(c, CAt):
+        return f"{show(c.f, True)} at {show_pos(c.at)}"
+    if isinstance(c, CNot):
+        return "not " + show_cond(c.c, True)
+    s = (" and " if isinstance(c, CAnd) else " or ").join(show_cond(p, True) for p in c.parts)
+    return f"({s})" if inner else s
+
+
+def cond_refs(c) -> set:
+    if isinstance(c, CAt):
+        return refs(c.at)
+    if isinstance(c, CNot):
+        return cond_refs(c.c)
+    return set().union(*(cond_refs(p) for p in c.parts))
 
 
 def show_interval(lo, hi, lc, hc) -> str:
@@ -204,7 +308,11 @@ def show_interval(lo, hi, lc, hc) -> str:
 def refs(a) -> set:
     if isinstance(a, Max):
         return set().union(*(refs(p) for p in a.parts))
-    return {a.name} if isinstance(a, Ref) else {a.var}
+    if isinstance(a, IfPos):
+        return cond_refs(a.cond) | refs(a.a) | refs(a.b)
+    if isinstance(a, FirstPos):
+        return refs(a.bound)  # (its own variable is bound inside it)
+    return {a.name} if isinstance(a, Ref) else refs(a.at)
 
 
 # ---------------------------------------------------------------- right sides
@@ -230,10 +338,12 @@ class Place:
     at: object  # a position written, or None
     on: Span | None
     domains: tuple = ()
+    start: bool = False  # "K from x" (formal): K at x and no K at x - ε
 
     def __str__(self) -> str:
         s = f"{show_kind(self.kind)} {_fmt(self.value)}%"
-        s += f" at {show_pos(self.at)}" + (" on " if self.domains else "") if self.at is not None else f" on {self.on}" + (" ∩ " if self.domains else "")
+        word = "from" if self.start else "at"
+        s += f" {word} {show_pos(self.at)}" + (" on " if self.domains else "") if self.at is not None else f" on {self.on}" + (" ∩ " if self.domains else "")
         return s + " ∩ ".join(map(str, self.domains))
 
 
@@ -241,9 +351,45 @@ class Place:
 class Places:
     items: tuple
     clip: bool = False  # where non-contradicting user edits
+    possible: bool = False  # written "where possible" (formal): also nothing at or left of the chip
 
     def __str__(self) -> str:
+        if self.possible:
+            return " & ".join(map(str, self.items)) + " where possible"
         return " & ".join(map(str, self.items)) + (" where non-contradicting user edits" if self.clip else "")
+
+
+@dataclass(frozen=True)
+class RAnd:
+    """A and B on a right side (formal), when one of them is not a plain placement."""
+    parts: tuple
+
+    def __str__(self) -> str:
+        return " and ".join(_rparen(p) for p in self.parts)
+
+
+@dataclass(frozen=True)
+class ROr:
+    """A or B on a right side (formal): where none holds, the leftmost operand that can be chosen."""
+    parts: tuple
+
+    def __str__(self) -> str:
+        return " or ".join(_rparen(p) for p in self.parts)
+
+
+def _rparen(p) -> str:
+    return f"({p})" if isinstance(p, (RAnd, ROr)) or isinstance(p, Places) and len(p.items) > 1 else str(p)
+
+
+@dataclass(frozen=True)
+class IfC:
+    """if C then A else B (formal), C a condition."""
+    cond: object
+    then: object
+    other: object
+
+    def __str__(self) -> str:
+        return f"if {show_cond(self.cond)} then {self.then} else {self.other}"
 
 
 @dataclass(frozen=True)
@@ -287,14 +433,56 @@ class Let:
         return f"let {self.var} = {self.first}; if {show(self.test)} at {self.var} then {self.then} else {self.other}"
 
 
+@dataclass(frozen=True)
+class If:
+    """if test at var then P else P, var bound before."""
+    var: str
+    test: object
+    then: object
+    other: object
+
+    def __str__(self) -> str:
+        return f"if {show(self.test)} at {self.var} then {self.then} else {self.other}"
+
+
+@dataclass(frozen=True)
+class Bind:
+    """let var = a position written; body."""
+    var: str
+    at: object
+    body: object
+
+    def __str__(self) -> str:
+        return f"let {self.var} = {show_pos(self.at)}; {self.body}"
+
+
+@dataclass(frozen=True)
+class Nothing:
+    """Places nothing."""
+
+    def __str__(self) -> str:
+        return "nothing"
+
+
 def placed_kinds(node) -> list[tuple[str, Fraction]]:
     if isinstance(node, Places):
         return [(p.kind, p.value) for p in node.items]
     if isinstance(node, First):
         return placed_kinds(node.body) if node.body is not None else []
-    if isinstance(node, Let):
+    if isinstance(node, (Let, If, IfC)):
         return list(dict.fromkeys(placed_kinds(node.then) + placed_kinds(node.other)))
+    if isinstance(node, Bind):
+        return placed_kinds(node.body)
+    if isinstance(node, (RAnd, ROr)):
+        return list(dict.fromkeys(k for p in node.parts for k in placed_kinds(p)))
     return []
+
+
+def _closure_rhs(node) -> bool:
+    """A right side the closure applies: placements, "and" and "or" of them."""
+    if isinstance(node, (Places, Nothing)):
+        return True
+    return isinstance(node, (RAnd, ROr)) and all(_closure_rhs(p) for p in node.parts)
 
 
 @dataclass(frozen=True)
@@ -307,10 +495,10 @@ class TimedRule:
 
     @property
     def scheduling(self) -> bool:
-        return bool(self.windows) or not isinstance(self.rhs, Places)
+        return bool(self.windows) or not _closure_rhs(self.rhs)
 
     def places(self) -> list[tuple[str, Fraction]]:
-        return list(dict.fromkeys(placed_kinds(self.rhs)))
+        return [kv for kv in dict.fromkeys(placed_kinds(self.rhs)) if kv[1] > 0]
 
     def __str__(self) -> str:
         left = And(tuple(([self.base] if not (isinstance(self.base, And) and not self.base.parts) else []) + list(self.windows)))
@@ -432,7 +620,7 @@ class _Parser:
             self.expect(",")
             var = self.name()
             self.expect(")")
-            return Edge(tok, f, var, self.offset())
+            return Edge(tok, f, Ref(var), self.offset())
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", tok) or tok in KEYWORDS:
             raise TimedError(f"a position is expected, not {tok!r}")
         return Ref(tok, self.offset())
@@ -463,10 +651,26 @@ class _Parser:
 
     # right sides
     def rhs(self):
+        if self.peek() == "nothing":
+            self.next()
+            return Nothing()
+        if self.peek() == "if":
+            self.next()
+            test = self.expr()
+            self.expect("at")
+            var = self.name()
+            self.expect("then")
+            then = self.rhs()
+            self.expect("else")
+            return If(var, test, then, self.rhs())
         if self.peek() == "let":
             self.next()
             var = self.name()
             self.expect("=")
+            if self.peek() != "first":
+                at = self.pos()
+                self.expect(";")
+                return Bind(var, at, self.rhs())
             first = self.first(var, body=False)
             self.expect(";")
             self.expect("if")
@@ -616,6 +820,63 @@ def _check_names(node, known: set) -> None:
         inner = known | {node.var}
         _check_names(node.then, inner)
         _check_names(node.other, inner)
+    elif isinstance(node, If):
+        pos(Ref(node.var), known)
+        _check_names(node.then, known)
+        _check_names(node.other, known)
+    elif isinstance(node, Bind):
+        pos(node.at, known)
+        if isinstance(node.at, FirstPos):
+            _check_first(node.at, known)
+        _check_names(node.body, known | {node.var})
+    elif isinstance(node, IfC):
+        _check_cond(node.cond, known)
+        _check_names(node.then, known)
+        _check_names(node.other, known)
+    elif isinstance(node, (RAnd, ROr)):
+        for p in node.parts:
+            _check_names(p, known)
+
+
+def _check_cond(c, known) -> None:
+    for n in cond_refs(c):
+        if n not in known and n not in ("+inf", "-inf"):
+            raise TimedError(f"{n} is not defined there")
+    for a in _cond_positions(c):
+        _check_pos(a, known)
+
+
+def _cond_positions(c) -> list:
+    if isinstance(c, CAt):
+        return [c.at]
+    if isinstance(c, CNot):
+        return _cond_positions(c.c)
+    return [a for p in c.parts for a in _cond_positions(p)]
+
+
+def _check_pos(a, known) -> None:
+    if isinstance(a, FirstPos):
+        _check_first(a, known)
+    elif isinstance(a, IfPos):
+        _check_cond(a.cond, known)
+        _check_pos(a.a, known)
+        _check_pos(a.b, known)
+    elif isinstance(a, Max):
+        for x in a.parts:
+            _check_pos(x, known)
+    elif isinstance(a, Edge):
+        _check_pos(a.at, known)
+
+
+def _check_first(f: FirstPos, known) -> None:
+    for n in refs(f.bound):
+        if n not in known and n not in ("+inf", "-inf"):
+            raise TimedError(f"{n} is not defined there")
+    _check_pos(f.bound, known)
+    inner = known | {f.var}
+    if f.cond is not None:
+        _check_cond(f.cond, inner)
+    _check_names(f.rhs, inner)
 
 
 @dataclass
@@ -623,6 +884,9 @@ class TimedRules:
     rules: list
     durations: dict = field(default_factory=dict)  # kind -> ("exact" | "minimum", seconds)
     restricted: dict = field(default_factory=dict)  # kind -> the labels that may place it
+    goals: str = ""  # (formal) the goals line, as written
+    start: list = field(default_factory=list)  # (formal) (kind, where, user edit) of the start state
+    given: list = field(default_factory=list)  # (formal) (name, kind of thing) the user gives
 
     def __post_init__(self) -> None:
         labels = [r.label for r in self.rules if r.label]
@@ -696,6 +960,443 @@ def _document(text: str):
             current += " " + s
     flush()
     return rules, durations, restricted
+
+
+# ---------------------------------------------------------------- the formal syntax (requirements § Formal syntax)
+
+
+def _normalize(text: str) -> str:
+    return text.replace("−", "-")
+
+
+class _Formal(_Parser):
+    """The formal syntax of a set of rules (OmniApp's scheduler_requirements.md § Formal syntax): element types
+    between quotation marks, names without them (`names`: name -> formula)."""
+
+    def __init__(self, text: str, names: dict) -> None:
+        super().__init__(_normalize(text))
+        self.names = names
+        self.placing = False  # reading an element expression a right side places: "on I" is its placement
+
+    # left sides
+    def unary(self):
+        tok = self.peek()
+        if tok in ("not", "no"):
+            self.next()
+            f = self.unary()
+            if isinstance(f, Window):
+                if not (f.every and f.present):
+                    raise TimedError("'no' before a window is read only as 'no E on I'")
+                return Window(f.f, f.lo, f.hi, f.lo_closed, f.hi_closed, False, True)
+            return Not(f)
+        if tok == "end" and self.peek(1) == "of":
+            self.words("end", "of")
+            return self.postfix(EndOf(self.unary()))
+        if tok in ("-∞", "-inf"):
+            self.next()
+            return MinusInf()
+        if tok == "(":
+            self.next()
+            f = self.expr()
+            self.expect(")")
+            return self.postfix(f)
+        if tok is not None and tok.startswith('"'):
+            kind = self.kind()
+            op = "present"
+            if self.peek() in _OPS and self.peek(1) is not None and self.peek(1).endswith("%"):
+                op = _OPS[self.next()]
+            if self.peek() is not None and self.peek().endswith("%"):
+                return self.postfix(Atom(kind, "=" if op == "present" else op, _percent(self.next())))
+            return self.postfix(Atom(kind))
+        name = self.next()
+        if name not in self.names:
+            raise TimedError(f"{name!r} is not a name: an element type is written between quotation marks")
+        return self.postfix(self.names[name])
+
+    def postfix(self, f):
+        while True:
+            if self.peek() == "for" and self.peek(1) in _OPS:
+                self.next()
+                op = _OPS[self.next()]
+                f = Dur(f, op, duration(self.next()))
+            elif self.peek() == "on" and self.peek(1) in ("[", "(") and not self.placing:
+                self.next()
+                lo, hi, lc, hc = self.span_parts()
+                return Window(f, lo, hi, lc, hc, True, True, every=True)
+            else:
+                return f
+
+    def kind(self) -> str:
+        tok = self.next()
+        if not tok.startswith('"') or not tok[1:-1].strip():
+            raise TimedError(f"an element type is expected, not {tok!r}")
+        return tok[1:-1].strip()
+
+    # conditions
+    def cond(self):
+        parts = [self.cand()]
+        while self.peek() == "or":
+            self.next()
+            parts.append(self.cand())
+        return parts[0] if len(parts) == 1 else COr(tuple(parts))
+
+    def cand(self):
+        parts = [self.cnot()]
+        while self.peek() == "and":
+            self.next()
+            parts.append(self.cnot())
+        return parts[0] if len(parts) == 1 else CAnd(tuple(parts))
+
+    def cnot(self):
+        if self.peek() == "not":
+            self.next()
+            return CNot(self.cnot())
+        f = self.conj_no_and()
+        self.expect("at")
+        return CAt(f, self.pos())
+
+    def conj_no_and(self):
+        """E in "E at x": an element expression (its "and" written "&" or inside parentheses)."""
+        parts = [self.unary()]
+        while self.peek() == "&":
+            self.next()
+            parts.append(self.unary())
+        return parts[0] if len(parts) == 1 else And(tuple(parts))
+
+    # positions
+    def pos(self):
+        tok = self.peek()
+        if tok == "(" and self.peek(1) == "if":
+            self.next()
+            self.next()
+            c = self.cond()
+            self.expect("then")
+            a = self.pos()
+            self.expect("else")
+            b = self.pos()
+            self.expect(")")
+            return IfPos(c, a, b)
+        if tok == "first":
+            self.next()
+            var = self.name()
+            self.expect(">=", "≥")
+            bound = self.pos()
+            self.expect("for")
+            rhs = self.rhs_and()
+            c = None
+            if self.peek() == "where":
+                self.next()
+                c = self.cond()
+            return FirstPos(var, bound, rhs, c)
+        tok = self.next()
+        if tok in ("+∞", "∞", "+inf"):
+            return Ref("+inf")
+        if tok in ("-∞", "-inf"):
+            return Ref("-inf")
+        if tok in ("l", "r") and self.peek() == "(":
+            self.next()
+            f = self.expr()
+            self.expect(",")
+            at = self.pos()
+            self.expect(")")
+            off, eps = self.offsets()
+            return Edge(tok, f, at, off, eps)
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", tok) or tok in KEYWORDS:
+            raise TimedError(f"a position is expected, not {tok!r}")
+        off, eps = self.offsets()
+        return Ref(tok, off, eps)
+
+    def offsets(self):
+        off, eps = Fraction(0), 0
+        while self.peek() in ("+", "-") and self.peek(1) is not None and (
+                self.peek(1) == "ε" or re.fullmatch(rf"{_NUM}(?:s|min|h|d)?", self.peek(1))):
+            sign = 1 if self.next() == "+" else -1
+            tok = self.next()
+            if tok == "ε":
+                eps += sign
+            else:
+                off += sign * duration(tok)
+        return off, eps
+
+    # right sides
+    def rhs(self):
+        if self.peek() == "nothing":
+            self.next()
+            return Nothing()
+        if self.peek() == "if":
+            self.next()
+            c = self.cond()
+            self.expect("then")
+            a = self.rhs()
+            self.expect("else")
+            return IfC(c, a, self.rhs())
+        if self.peek() == "let":
+            self.next()
+            var = self.name()
+            self.expect("=")
+            at = self.pos()
+            self.expect(";")
+            return Bind(var, at, self.rhs())
+        out = self.rhs_or()
+        if self.peek() == "where":
+            self.words("where", "possible")
+            if not isinstance(out, Places):
+                raise TimedError("'where possible' follows placements")
+            out = Places(out.items, True, True)
+        return out
+
+    def rhs_or(self):
+        parts = [self.rhs_and()]
+        while self.peek() == "or":
+            self.next()
+            parts.append(self.rhs_and())
+        return parts[0] if len(parts) == 1 else ROr(tuple(parts))
+
+    def rhs_and(self):
+        parts = [self.rhs_atom()]
+        while self.peek() in ("and", "&"):
+            self.next()
+            parts.append(self.rhs_atom())
+        return _conjoin(parts)
+
+    def rhs_atom(self):
+        if self.peek() == "(":
+            self.next()
+            r = self.rhs_or()
+            self.expect(")")
+            return r
+        self.placing = True
+        try:
+            f = self.unary()
+        finally:
+            self.placing = False
+        at, on, start = Ref("p"), None, False
+        if self.peek() in ("at", "from"):
+            start = self.next() == "from"
+            at = self.pos()
+        elif self.peek() == "on":
+            self.next()
+            at, on = None, self.span()
+        return _to_rhs(f, at, on, start)
+
+
+def _conjoin(parts):
+    parts = [p for p in parts if not isinstance(p, Nothing)]
+    if not parts:
+        return Nothing()
+    if all(isinstance(p, Places) and not p.clip for p in parts):
+        return Places(tuple(i for p in parts for i in p.items))
+    return parts[0] if len(parts) == 1 else RAnd(tuple(parts))
+
+
+def _to_rhs(f, at, on, start):
+    """An element expression on a right side: an element without a percentage is 100%, "no E" is E 0% (and not E
+    for an expression of elements)."""
+    def place(kind, value):
+        return Places((Place(kind, value, at, on, (), start),))
+    if isinstance(f, Atom):
+        if f.op not in ("present", "="):
+            raise TimedError(f"a right side places a percentage, not {show(f)}")
+        return place(f.kind, Fraction(100) if f.op == "present" else f.value)
+    if isinstance(f, Not):
+        g = f.f
+        if isinstance(g, Atom) and g.op == "present":
+            return place(g.kind, Fraction(0))
+        if isinstance(g, Or):
+            return _conjoin([_to_rhs(Not(p), at, on, start) for p in g.parts])
+        if isinstance(g, And):
+            return ROr(tuple(_to_rhs(Not(p), at, on, start) for p in g.parts)) if g.parts else Nothing()
+        if isinstance(g, Not):
+            return _to_rhs(g.f, at, on, start)
+        raise TimedError(f"a right side cannot place {show(f)}")
+    if isinstance(f, And):
+        return _conjoin([_to_rhs(p, at, on, start) for p in f.parts])
+    if isinstance(f, Or):
+        if not f.parts:
+            raise TimedError("a right side cannot place 'false'")
+        return ROr(tuple(_to_rhs(p, at, on, start) for p in f.parts))
+    raise TimedError(f"a right side cannot place {show(f)}")
+
+
+def _pointwise(f) -> bool:
+    """A left side met at points only (end of E, -∞): p is then the point itself."""
+    if isinstance(f, (EndOf, MinusInf)):
+        return True
+    if isinstance(f, Or):
+        return bool(f.parts) and all(_pointwise(p) for p in f.parts)
+    if isinstance(f, And):
+        return any(_pointwise(p) for p in f.parts)
+    return False
+
+
+def _deep_minus_inf(f) -> bool:
+    if isinstance(f, MinusInf):
+        return True
+    if isinstance(f, (Not, Dur, EndOf, Window)):
+        return _deep_minus_inf(f.f)
+    if isinstance(f, (And, Or)):
+        return any(_deep_minus_inf(p) for p in f.parts)
+    return False
+
+
+def parse_formal_rule(label: str, left: str, right: str, names: dict) -> TimedRule:
+    """One rule "left → right" of the formal syntax."""
+    p = _Formal(left, names)
+    lhs = p.expr()
+    if p.peek() is not None:
+        raise TimedError(f"unexpected {p.peek()!r} in the left side")
+    conj = lhs.parts if isinstance(lhs, And) else (lhs,)
+    windows = tuple(c for c in conj if isinstance(c, Window))
+    base = [c for c in conj if not isinstance(c, Window)]
+    if _has_window(And(tuple(base))):
+        raise TimedError("a window predicate is a conjunct of the whole left side")
+    if not base:
+        raise TimedError("a rule needs a left side besides its windows")
+    base_f = base[0] if len(base) == 1 else And(tuple(base))
+    if _deep_minus_inf(base_f) and not _minus_inf(base_f):
+        raise TimedError("-∞ is read as an operand of the left side's 'or'")
+    if any("p" in refs(w.lo) | refs(w.hi) for w in windows) and not _pointwise(base_f):
+        raise TimedError("a window relative to p needs a left side met at points")
+    q = _Formal(right, names)
+    rhs = q.rhs()
+    if q.peek() is not None:
+        raise TimedError(f"unexpected {q.peek()!r} in the right side")
+    _check_names(rhs, set(ANCHORS))
+    text = " ".join(f"{left} → {right}".split())
+    # the rule reads the line without what is there only because of its own right side
+    windows = tuple(Window(w.f, w.lo, w.hi, w.lo_closed, w.hi_closed, w.present, True, w.every) for w in windows)
+    return TimedRule(label, base_f, windows, rhs, text)
+
+
+def _split_rule(text: str):
+    t = _normalize(" ".join(text.split()))
+    for arrow in ("↔", "→", "->"):
+        if arrow in t:
+            a, b = t.split(arrow, 1)
+            return arrow, a.strip(), b.strip()
+    raise TimedError(f"a rule has an arrow: {text.strip()!r}")
+
+
+def _top_split(text: str, sep=",") -> list[str]:
+    out, depth, cur = [], 0, ""
+    for ch in text:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        if ch == sep and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+GIVEN_KINDS = ("element types", "rules", "periodic intervals", "goals")
+
+
+def _exact_duration(rule: TimedRule):
+    """'"K" → "K" on [l, l + d] and no "K" at l + d + ε': K lasts exactly d."""
+    r = rule.rhs
+    if rule.windows or not isinstance(rule.base, Atom) or rule.base.op != "present" or not isinstance(r, Places):
+        return None
+    if len(r.items) != 2 or r.clip:
+        return None
+    a, b = r.items
+    k = rule.base.kind
+    if not (a.kind == b.kind == k and a.value == 100 and b.value == 0 and a.on is not None and b.at is not None):
+        return None
+    lo, hi = a.on.lo, a.on.hi
+    if not (isinstance(lo, Ref) and lo == Ref("l") and isinstance(hi, Ref) and hi.name == "l" and hi.eps == 0 and hi.off > 0
+            and a.on.lc and a.on.hc and b.at == Ref("l", hi.off, 1)):
+        return None
+    return k, hi.off
+
+
+def parse_formal(text: str, tasks=(), tree_rules=()) -> TimedRules:
+    """A set of rules in the formal syntax (OmniApp's default_scheduler_rules_math.md). `tasks`: the element types
+    the user gives as "element types"; `tree_rules`: the rules the user gives as "rules", in the same syntax. The
+    rules are labelled R1, R2, ... in their order ("A ↔ B" gives two)."""
+    names: dict = {}
+    given: list = []
+    goals = ""
+    reserved: list = []
+    start: list = []
+    items: list = []  # rule texts, in order
+    in_start = False
+    for raw in _normalize(text).splitlines():
+        line = raw.split("//", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        s = line.strip()
+        indented = line[0].isspace()
+        if not indented:
+            in_start = False
+        if s.startswith("given:"):
+            parts = [x.strip() for x in s[len("given:"):].split(",", 1)]
+            if len(parts) != 2 or parts[1] not in GIVEN_KINDS:
+                raise TimedError(f"'given: N, K' with K one of {', '.join(GIVEN_KINDS)} is expected, not {s!r}")
+            name, kind = parts
+            given.append((name, kind))
+            if kind == "element types":
+                names[name] = Or(tuple(Atom(t) for t in tasks))
+            continue
+        if s.startswith("goals:"):
+            goals = " ".join(s[len("goals:"):].split())
+            continue
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)", s)
+        if m and not indented:
+            f = _Formal(m.group(2), names)
+            names[m.group(1)] = f.expr()
+            if f.peek() is not None:
+                raise TimedError(f"unexpected {f.peek()!r} in the name {m.group(1)}")
+            continue
+        if indented and s.startswith("- ") and in_start:
+            m2 = re.fullmatch(r"-\s*(not user edit|user edit):\s*(.+)", s)
+            if not m2:
+                raise TimedError(f"'not user edit:' or 'user edit:' is expected under 'start:', not {s!r}")
+            for part in _top_split(m2.group(2)):
+                m3 = re.fullmatch(r'"([^"]+)"\s+on\s+(.+)', part)
+                if not m3:
+                    raise TimedError(f"'\"E\" on I' is expected in the start state, not {part!r}")
+                start.append((m3.group(1), " ".join(m3.group(2).split()), m2.group(1) == "user edit"))
+            continue
+        if s.startswith("- "):
+            body = s[2:].strip()
+            if body == "start:":
+                in_start = True
+                continue
+            if body.startswith("reserved:"):
+                for part in _top_split(body[len("reserved:"):]):
+                    if not (part.startswith('"') and part.endswith('"')):
+                        raise TimedError(f"an element type is expected after 'reserved:', not {part!r}")
+                    reserved.append(part[1:-1])
+                continue
+            items.append(body)
+            continue
+        if indented and items:
+            items[-1] += " " + s
+            continue
+        raise TimedError(f"unexpected line {s!r}")
+    if any(k == "rules" for _, k in given):
+        items += list(tree_rules)
+    elif tree_rules:
+        raise TimedError("the document takes no rules of the user")
+    rules: list = []
+    for body in items:
+        arrow, a, b = _split_rule(body)
+        pairs = [(a, b)] if arrow != "↔" else [(a, b), (b, a)]
+        for left, right in pairs:
+            rules.append(parse_formal_rule(f"R{len(rules) + 1}", left, right, names))
+    durations = {}
+    for r in rules:
+        got = _exact_duration(r)
+        if got is not None:
+            durations[got[0]] = ("exact", got[1])
+    restricted = {k: tuple(r.label for r in rules if any(kk == k for kk, _ in r.places())) for k in reserved}
+    return TimedRules(rules, durations, restricted, goals, start, given)
 
 
 # ---------------------------------------------------------------- the line
@@ -795,16 +1496,28 @@ class Evaluator:
     def forbidden(self, kind, value) -> IntervalSet:
         out = EMPTY
         for c in self.claims:
-            if c.kind == kind and (c.value is None or c.value != value):
+            if c.kind != kind:
+                continue
+            if value == 0 and c.value is not None or value != 0 and (c.value is None or c.value != value):
                 out = out | c.region
         return out
 
     def env(self, comp):
-        return {"l": comp.lo if comp is not None else None, "r": _right(comp) if comp is not None else None, "now": self.now}
+        if comp is MINUS_INF:
+            return {"l": -INF, "r": -INF, "p": -INF, "now": self.now}
+        out = {"l": comp.lo if comp is not None else None, "r": _right(comp) if comp is not None else None, "now": self.now}
+        if comp is not None and comp.lo == comp.hi:
+            out["p"] = comp.lo  # a left side met at points: p is the point
+        return out
 
     def pos(self, a, env, vals):
         if isinstance(a, Max):
             return max((self.pos(x, env, vals) for x in a.parts), key=_key)
+        if isinstance(a, IfPos):
+            return self.pos(a.a if self.holds(a.cond, env, vals) else a.b, env, vals)
+        if isinstance(a, FirstPos):
+            t = self.earliest_for(a, env, vals)
+            return INF if t is None else t
         if isinstance(a, Ref):
             if a.name == "+inf":
                 return INF
@@ -814,12 +1527,39 @@ class Evaluator:
             if x is None:
                 raise TimedError(f"{a.name} has no value there")
         else:
-            t = env[a.var]
-            iv = _component(region_of(a.f, vals), t)
+            t = self.pos(a.at, env, vals)
+            iv = _component(region_of(a.f, vals), t) if type(t) is Pos else None
             if iv is None:
-                raise TimedError(f"{show(a.f)} is not met at {a.var}")
+                raise TimedError(f"{show(a.f)} is not met at {show_pos(a.at)}")
             x = iv.lo if a.side == "l" else _right(iv)
-        return x + a.off if type(x) is Pos else x
+        return x + a.off + Pos(0, a.eps) if type(x) is Pos else x
+
+    # conditions (formal)
+    def holds(self, c, env, vals) -> bool:
+        if isinstance(c, CAt):
+            x = self.pos(c.at, env, vals)
+            return type(x) is Pos and region_of(c.f, vals).contains(x)
+        if isinstance(c, CNot):
+            return not self.holds(c.c, env, vals)
+        if isinstance(c, CAnd):
+            return all(self.holds(p, env, vals) for p in c.parts)
+        return any(self.holds(p, env, vals) for p in c.parts)
+
+    def cond_set(self, c, var, env, vals) -> IntervalSet:
+        """The positions x of var where the condition holds."""
+        if isinstance(c, CAt):
+            if var not in refs(c.at):
+                return IntervalSet.universe() if self.holds(c, env, vals) else EMPTY
+            if not isinstance(c.at, Ref) or c.at.name != var:
+                raise TimedError(f"a condition on {var} reads {var} plus a distance, not {show_pos(c.at)}")
+            return region_of(c.f, vals).shift(-(Pos(c.at.off, c.at.eps)))
+        if isinstance(c, CNot):
+            return self.cond_set(c.c, var, env, vals).complement()
+        out = IntervalSet.universe() if isinstance(c, CAnd) else EMPTY
+        for p in c.parts:
+            s = self.cond_set(p, var, env, vals)
+            out = out & s if isinstance(c, CAnd) else out | s
+        return out
 
     def span(self, s: Span, env, vals) -> IntervalSet:
         lo, hi = self.pos(s.lo, env, vals), self.pos(s.hi, env, vals)
@@ -840,6 +1580,11 @@ class Evaluator:
             for rule in self.rules.closure:
                 for comp in region_of(rule.base, vals).intervals:
                     for kind, value, s, clipped in self.execute(rule.rhs, self.env(comp), vals, comp, rule):
+                        if value == 0:
+                            bad = s & _present(vals, kind)
+                            if bad and record:
+                                self.contradictions.append((rule.label, kind, bad))
+                            continue
                         new = s - (vals.get(kind, {}).get(value, EMPTY))
                         if new:
                             vals, refused = _add(vals, kind, value, new)
@@ -859,8 +1604,17 @@ class Evaluator:
                 s = self.where(p, env, vals, comp)
                 if node.clip:
                     s = s - self.forbidden(p.kind, p.value)
+                if node.possible:
+                    s = s - IntervalSet.up_to(self.now)
                 out.append((p.kind, p.value, s, node.clip))
             return out
+        if isinstance(node, RAnd):
+            return [x for part in node.parts for x in self.execute(part, env, vals, comp, rule)]
+        if isinstance(node, ROr):
+            return self.choose(node, env, vals, comp, rule)
+        if isinstance(node, IfC):
+            branch = node.then if self.holds(node.cond, env, vals) else node.other
+            return self.execute(branch, env, vals, comp, rule)
         if isinstance(node, First):
             t = self.earliest(node, env, vals, rule)
             return [] if t is None else self.execute(node.body, {**env, node.var: t}, vals, comp, rule)
@@ -871,16 +1625,52 @@ class Evaluator:
             inner = {**env, node.var: t}
             branch = node.then if region_of(node.test, vals).contains(t) else node.other
             return self.execute(branch, inner, vals, comp, rule)
+        if isinstance(node, If):
+            branch = node.then if region_of(node.test, vals).contains(env[node.var]) else node.other
+            return self.execute(branch, env, vals, comp, rule)
+        if isinstance(node, Bind):
+            t = self.pos(node.at, env, vals)
+            return [] if type(t) is not Pos else self.execute(node.body, {**env, node.var: t}, vals, comp, rule)
+        if isinstance(node, Nothing):
+            return []
         raise TypeError(node)
+
+    def choose(self, node, env, vals, comp, rule):
+        """An "or" on a right side: where no operand holds yet, the leftmost one that can be chosen there (no user
+        edit contradicted by what it places)."""
+        ops = [self.execute(part, env, vals, comp, rule) for part in node.parts]
+        where = EMPTY
+        for op in ops:
+            for _, _, s, _ in op:
+                where = where | s
+        held = EMPTY
+        for op in ops:
+            ok = where
+            for kind, value, s, _ in op:
+                have = vals.get(kind, {}).get(value, EMPTY) if value != 0 else _present(vals, kind).complement()
+                ok = ok & (have | s.complement())
+            held = held | ok
+        left = where - held
+        out = []
+        for op in ops:
+            if not left:
+                break
+            ok = left
+            for kind, value, s, _ in op:
+                ok = ok - (s & self.forbidden(kind, value))
+            if ok:
+                out += [(kind, value, s & ok, True) for kind, value, s, _ in op]
+                left = left - ok
+        return out
 
     def where(self, p: Place, env, vals, comp) -> IntervalSet:
         if p.at is not None:
-            if "p" in refs(p.at):
+            if "p" in refs(p.at) and comp is not None and comp is not MINUS_INF and comp.lo != comp.hi:
                 s = comp_set(comp).shift(self.pos(p.at, {**env, "p": Pos(0)}, vals))
             else:
                 x = self.pos(p.at, env, vals)
                 s = IntervalSet.of(Interval.point(x)) if type(x) is Pos else EMPTY
-        elif "p" in refs(p.on.lo) | refs(p.on.hi):
+        elif "p" in refs(p.on.lo) | refs(p.on.hi) and comp is not None and comp is not MINUS_INF and comp.lo != comp.hi:
             s = comp_set(comp) + self.span(p.on, {**env, "p": Pos(0)}, vals)
         else:
             s = self.span(p.on, env, vals)
@@ -909,10 +1699,41 @@ class Evaluator:
                 return t
         raise TimedError(f"({rule.label}) finds no position in {STEPS} steps")
 
+    def earliest_for(self, first: FirstPos, env, vals):
+        """first x >= bound for R where C: the leftmost x, right of the chip, where C holds and R can be chosen
+        (`chosen_from`); None if there is none."""
+        t = self.pos(first.bound, env, vals)
+        if type(t) is float and t < 0 or type(t) is Pos and t <= self.now:
+            t = self.now + EPS  # nothing placed at or left of the chip
+        kinds = [kv for kv in placed_kinds(first.rhs) if kv[1] > 0]
+        for _ in range(STEPS):
+            if type(t) is not Pos:
+                return None
+            inner = {**env, first.var: t}
+            if first.cond is not None:
+                nxt = (self.cond_set(first.cond, first.var, env, vals) & IntervalSet.of(Interval(t, INF, True, False))).inf()
+                if nxt != t:
+                    t = nxt
+                    continue
+            s = EMPTY
+            for kind, value, got, _ in self.execute(first.rhs, inner, vals, None, None):
+                if value == 0:
+                    continue
+                spec = self.rules.durations.get(kind)
+                for iv in got.intervals:
+                    s = s | (IntervalSet.of(Interval(iv.lo, iv.lo + spec[1], True, True)) if spec is not None and type(iv.lo) is Pos else IntervalSet.of(iv))
+            nxt = self.free_from_set(s, vals, kinds, t)
+            if nxt == t:
+                return t
+            t = nxt
+        raise TimedError(f"first {first.var} finds no position in {STEPS} steps")
+
     def free_from(self, span: Span, env, vals, kinds, t):
-        """t if these kinds can be put on the span at t: no user edit contradicted, directly
+        return self.free_from_set(self.span(span, env, vals), vals, kinds, t)
+
+    def free_from_set(self, s: IntervalSet, vals, kinds, t):
+        """t if these kinds can be put on s at t: no user edit contradicted, directly
         or through the rules, and each one's declared duration kept; else a later t to try."""
-        s = self.span(span, env, vals)
         if not s:
             return t
         start = s.intervals[0].lo
@@ -946,32 +1767,46 @@ class Evaluator:
             vals = self.line()
             best = None
             for n, rule in enumerate(self.rules.scheduling):
-                comps = region_of(rule.base, vals).intervals
+                comps = list(region_of(rule.base, vals).intervals)
                 last_past = max((i for i, iv in enumerate(comps) if iv.lo < self.now), default=None)
+                if _minus_inf(rule.base):
+                    # -∞ is the first instance, owed only while no later one is in the past
+                    comps.insert(0, MINUS_INF)
+                    last_past = 0 if last_past is None else last_past + 1
                 for i, iv in enumerate(comps):
-                    key = (n, iv.lo, _right(iv))
+                    key = (n, -INF, -INF) if iv is MINUS_INF else (n, iv.lo, _right(iv))
                     if key in done:
                         continue
                     env = self.env(iv)
-                    due = _right(iv)
-                    for w in rule.windows:
-                        due = max(due, self.pos(w.hi, env, vals), key=_key)
-                    if type(due) is not Pos or due > self.horizon:
-                        continue
-                    if due < self.now and i != last_past:
-                        continue
+                    if iv is MINUS_INF:
+                        if i != last_past:
+                            continue
+                        due = -INF
+                    else:
+                        due = _right(iv)
+                        for w in rule.windows:
+                            due = max(due, self.pos(w.hi, env, vals), key=_key)
+                        if type(due) is not Pos or due > self.horizon:
+                            continue
+                        if due < self.now and i != last_past:
+                            continue
                     if not self.windows_hold(rule, env, vals, key):
                         continue
-                    cand = (_key(due), n, _key(iv.lo))
+                    cand = (_key(due), n, _key(-INF if iv is MINUS_INF else iv.lo))
                     if best is None or cand < best[0]:
                         best = (cand, n, rule, iv, key, due)
             if best is None:
                 break
             _, n, rule, iv, key, due = best
             done.add(key)
-            self.decisions.append((rule.label, iv.lo, _right(iv), due))
+            self.decisions.append((rule.label, -INF if iv is MINUS_INF else iv.lo, -INF if iv is MINUS_INF else _right(iv), due))
             for kind, value, s, clipped in self.execute(rule.rhs, self.env(iv), vals, iv, rule):
                 if not s:
+                    continue
+                if value == 0:
+                    bad = s & _present(vals, kind)
+                    if bad:
+                        self.contradictions.append((rule.label, kind, bad))
                     continue
                 if not clipped:
                     bad = s & self.forbidden(kind, value)
@@ -990,7 +1825,8 @@ class Evaluator:
             got = {}
             for comp in region_of(rule.base, line).intervals:
                 for kind, value, s, _ in self.execute(rule.rhs, self.env(comp), line, comp, rule):
-                    got[(kind, value)] = got.get((kind, value), EMPTY) | s
+                    if value != 0:
+                        got[(kind, value)] = got.get((kind, value), EMPTY) | s
             for (kind, value), s in got.items():
                 s = s - base.get(kind, {}).get(value, EMPTY)
                 if s:
@@ -1006,6 +1842,10 @@ class Evaluator:
             seen = excluded if w.exclude_self and own else vals
             lo, hi = self.pos(w.lo, env, vals), self.pos(w.hi, env, vals)
             iv = Interval.make(lo, hi, w.lo_closed and lo != -INF, w.hi_closed and hi != INF)
+            if w.every and w.present:
+                if iv is not None and not IntervalSet.of(iv).issubset(region_of(w.f, seen)):
+                    return False
+                continue
             present = iv is not None and bool(region_of(w.f, seen) & IntervalSet.of(iv))
             if present != w.present:
                 return False
@@ -1014,6 +1854,20 @@ class Evaluator:
 
 def comp_set(comp) -> IntervalSet:
     return IntervalSet.of(comp)
+
+
+MINUS_INF = object()  # the instance of a left side at p = -∞
+
+
+def _minus_inf(f) -> bool:
+    return isinstance(f, MinusInf) or isinstance(f, Or) and any(isinstance(p, MinusInf) for p in f.parts)
+
+
+def _present(vals, kind) -> IntervalSet:
+    out = EMPTY
+    for g in vals.get(kind, {}).values():
+        out = out | g
+    return out
 
 
 def _key(x):
